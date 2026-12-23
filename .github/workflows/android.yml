@@ -1,0 +1,102 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.7.2"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: HeroBastion
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        working-directory: .
+        run: unzip -q HeroBastion.zip
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1-mesa-dri
+
+      - name: Install Godot and export templates
+        run: |
+          BASE=https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable
+          wget -q $BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip
+          wget -q $BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz
+          unzip -q Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip
+          sudo mv Godot_v${GODOT_VERSION}-stable_linux.x86_64 /usr/local/bin/godot
+          TEMPLATES=$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          mkdir -p $TEMPLATES
+          unzip -q Godot_v${GODOT_VERSION}-stable_export_templates.tpz
+          mv templates/* $TEMPLATES/
+          rm -rf templates *.zip *.tpz
+
+      - name: Install Android SDK packages
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "build-tools;35.0.1" "platforms;android-35"
+
+      - name: Import project
+        run: godot --headless --path . --import
+
+      - name: Smoke test and screenshots
+        run: |
+          set -o pipefail
+          timeout 180 xvfb-run -a -s "-screen 0 720x1280x24" \
+            godot --path . --rendering-driver opengl3 --audio-driver Dummy \
+            --resolution 450x800 res://tests/smoke.tscn 2>&1 | tee smoke.log
+          grep -q "SMOKE TEST PASSED" smoke.log
+          ! grep -E "SCRIPT ERROR|SHADER ERROR|Parse Error|Failed to load script" smoke.log
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: |
+            HeroBastion/screenshots/*.png
+            HeroBastion/smoke.log
+          if-no-files-found: ignore
+
+      - name: Configure Android export
+        run: |
+          keytool -genkeypair -keystore $RUNNER_TEMP/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p $HOME/.config/godot
+          cat > $HOME/.config/godot/editor_settings-${GODOT_VERSION%.*}.tres <<SETTINGS
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          SETTINGS
+
+      - name: Export APK
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ runner.temp }}/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+        run: |
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" build/HeroBastion.apk
+          test -s build/HeroBastion.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HeroBastion-apk
+          path: HeroBastion/build/HeroBastion.apk
